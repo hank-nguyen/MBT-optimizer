@@ -1,6 +1,5 @@
 """Training loop shared by the optimizer and model comparisons, with optional MBT learning rates."""
 
-import math
 import time
 
 import torch
@@ -52,25 +51,33 @@ def _save(state, path):
 
 
 def fit(net, loaders, op_name, lr, run_dir, device, *, mbt=False, alpha=1e-4, beta=0.5, num_iter=20,
-        epochs=200, patience=50, stall_epochs=5, resume=False):  # fmt: skip
-    """Train `net` and return its history. Writes history.json, best.pt and last.pt to `run_dir`.
+        epochs=200, patience=50, stall_epochs=5, resume=False, config=None):  # fmt: skip
+    """Train `net` and return its history. Writes config.json, history.json, best.pt and last.pt to `run_dir`.
 
     mbt=True finds the learning rate by backtracking, starting from `lr`: once for SGD, every epoch for the
     momentum methods. When neither training loss nor `valid` accuracy has improved for more than
     `stall_epochs` epochs, it switches for good to plain SGD with alpha=0.5 (Section 4.1.2 of the paper).
     Training stops after more than `patience` such epochs, or when the weights are no longer finite.
+
+    Existing results are never overwritten: pass resume=True to continue them, which requires the same `config`.
     """
     train_loader, valid_loader, test_loader = loaders
-    run_dir.mkdir(parents=True, exist_ok=True)
+    config = config or {}
+    has_results = (run_dir / "last.pt").exists()
+    if has_results and not resume:
+        raise FileExistsError(f"{run_dir} already has results: use --resume to continue, or another --out-dir")
     criterion = nn.CrossEntropyLoss()
     optimizer = OPTIMIZERS[op_name](net.parameters(), lr=lr)
     finder = LRFinder(net, optim.SGD(net.parameters(), lr=lr), criterion, device) if mbt else None
     history = {k: [] for k in HISTORY_KEYS}
     # Everything besides weights, optimizer and RNG that the next epoch depends on.
-    s = {"op": op_name, "alpha": alpha, "best_loss": math.inf, "best_acc": -1.0, "stale_loss": 0, "stale_acc": 0}
+    s = {"op": op_name, "alpha": alpha, "best_loss": 1e10, "best_acc": -1.0, "stale_loss": 0, "stale_acc": 0,
+         "diverged": False}  # fmt: skip
 
-    if resume and (run_dir / "last.pt").exists():
+    if has_results:
         ckpt = torch.load(run_dir / "last.pt", map_location="cpu")
+        if ckpt["config"] != config:
+            raise ValueError(f"{run_dir} was run with {ckpt['config']}, not {config}: use another --out-dir")
         s, history = ckpt["state"], ckpt["history"]
         net.load_state_dict(ckpt["net"])
         optimizer = OPTIMIZERS[s["op"]](net.parameters(), lr=lr)
@@ -80,10 +87,13 @@ def fit(net, loaders, op_name, lr, run_dir, device, *, mbt=False, alpha=1e-4, be
         torch.set_rng_state(ckpt["rng"])
         print(f"Resuming {run_dir} after epoch {len(history['lr']) - 1}")
 
+    else:
+        save_json({**config, "torch": torch.__version__}, run_dir / "config.json")
+
     for epoch in range(len(history["lr"]), epochs):
         start = time.time()
         stalled = min(s["stale_loss"], s["stale_acc"])
-        if stalled > patience:
+        if s["diverged"] or stalled > patience:
             break
         if mbt:
             if stalled > stall_epochs:
@@ -98,7 +108,7 @@ def fit(net, loaders, op_name, lr, run_dir, device, *, mbt=False, alpha=1e-4, be
         for key, value in zip(HISTORY_KEYS, (lr_now, acc_train, acc_valid, loss_train, loss_valid), strict=True):
             history[key].append(value)
 
-        improved = loss_train <= s["best_loss"]  # False for NaN
+        improved = loss_train <= s["best_loss"]  # False for NaN and inf
         s["stale_loss"] = 0 if improved else s["stale_loss"] + 1
         s["best_loss"] = loss_train if improved else s["best_loss"]
         improved = acc_valid > s["best_acc"]
@@ -107,16 +117,18 @@ def fit(net, loaders, op_name, lr, run_dir, device, *, mbt=False, alpha=1e-4, be
             s["best_acc"] = acc_valid
             _save({"net": net.state_dict(), "acc": acc_valid, "epoch": epoch}, run_dir / "best.pt")
 
+        s["diverged"] = not all(p.isfinite().all() for p in net.parameters())
+
         save_json(history, run_dir / "history.json")
-        _save({"net": net.state_dict(), "optimizer": optimizer.state_dict(), "state": s, "history": history,
-               "finder_lr": float(finder.lr_current) if mbt else None, "rng": torch.get_rng_state()},
+        _save({"config": config, "net": net.state_dict(), "optimizer": optimizer.state_dict(),
+               "state": s, "history": history, "rng": torch.get_rng_state(),
+               "finder_lr": float(finder.lr_current) if mbt else None},
               run_dir / "last.pt")  # fmt: skip
         print(f"epoch {epoch:3d} | lr {lr_now:.6f} | train loss {loss_train:.4f} acc {acc_train:.2f}% | "
               f"valid loss {loss_valid:.4f} acc {acc_valid:.2f}% (best {s['best_acc']:.2f}%) | "
               f"{time.time() - start:.0f}s", flush=True)  # fmt: skip
-        if math.isnan(loss_train) and not all(p.isfinite().all() for p in net.parameters()):
+        if s["diverged"]:
             print("Weights are not finite, stopping: this run cannot recover.")
-            break
 
     if test_loader is not None:  # held-out split: the test set is used once, on the selected weights
         net.load_state_dict(torch.load(run_dir / "best.pt", map_location="cpu")["net"])

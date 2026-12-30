@@ -42,7 +42,7 @@ def build_model(name, num_classes, bn_init="ones"):
     if bn_init not in ("ones", "uniform"):
         raise ValueError(f"bn_init must be 'ones' or 'uniform', got {bn_init!r}")
     net = MODELS[name](num_classes=num_classes)
-    if bn_init == "uniform":
+    if bn_init == "uniform" and not name.startswith("PreResNet"):  # PreResNet sets its own init
         for m in net.modules():
             if isinstance(m, nn.BatchNorm2d):
                 nn.init.uniform_(m.weight)

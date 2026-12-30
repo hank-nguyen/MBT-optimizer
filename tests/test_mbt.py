@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+import train
 import utils
 from lr_backtrack import LRFinder
 from models import MODELS, build_model
@@ -41,6 +42,7 @@ def test_bn_init():
     weights = {i: build_model("ResNet18", 10, i).bn1.weight for i in ("ones", "uniform")}
     assert (weights["ones"] == 1).all()
     assert weights["uniform"].min() >= 0 and weights["uniform"].std() > 0.1
+    assert (build_model("PreResNet20", 10, "uniform").bn.weight == 1).all()  # sets its own init
 
 
 class Quadratic(nn.Module):
@@ -108,6 +110,30 @@ def test_diverged_run_stops_early(tmp_path):
     loaders = make_loader(), make_loader(40), None
     history = fit(build_model("LeNet", 10), loaders, "MMT", 1e6, tmp_path, "cpu", epochs=20)
     assert len(history["lr"]) < 20
+    assert len(fit(build_model("LeNet", 10), loaders, "MMT", 1e6, tmp_path, "cpu", resume=True)["lr"]) == len(
+        history["lr"]
+    )
+
+
+def test_infinite_loss_counts_as_stale(monkeypatch, tmp_path):
+    monkeypatch.setattr(train, "run_epoch", lambda *a: (math.inf, 10.0))
+    history = fit(build_model("LeNet", 10), (None, None, None), "SGD", 0.1, tmp_path, "cpu", patience=3)
+    assert len(history["lr"]) == 5
+
+
+def test_results_are_never_mixed_or_overwritten(tmp_path):
+    def run(resume, **config):
+        loaders = make_loader(), make_loader(40), None
+        return fit(
+            build_model("LeNet", 10), loaders, "SGD", 0.1, tmp_path, "cpu", epochs=1, resume=resume, config=config
+        )
+
+    first = run(False, batch_size=20)
+    with pytest.raises(FileExistsError):
+        run(False, batch_size=20)
+    with pytest.raises(ValueError, match="batch_size"):
+        run(True, batch_size=50)
+    assert run(True, batch_size=20) == first
 
 
 def test_heldout_split(monkeypatch):

@@ -52,12 +52,10 @@ def get_loaders(dataset, batch_size, data_dir="./data", num_workers=8, val_size=
 
 
 def get_device(name="auto"):
-    if name != "auto":
-        return torch.device(name)
-    if torch.cuda.is_available():
-        torch.backends.cudnn.benchmark = True
-        return torch.device("cuda")
-    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if name == "auto":
+        name = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    torch.backends.cudnn.benchmark = True  # only affects CUDA
+    return torch.device(name)
 
 
 def add_common_args(parser):
@@ -78,6 +76,11 @@ def add_training_args(parser):
     parser.add_argument("--val-size", type=int, default=0,
                         help="training images held out for selection; 0: select on the test set")  # fmt: skip
     parser.add_argument("--resume", action="store_true", help="continue unfinished runs from their last epoch")
+
+
+def run_config(args, **extra):
+    """The settings that define a training run; --resume refuses to continue a run when they differ."""
+    return {k: getattr(args, k) for k in ("dataset", "batch_size", "val_size", "bn_init", "seed", "patience")} | extra
 
 
 def save_json(obj, path):

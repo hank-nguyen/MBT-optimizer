@@ -10,7 +10,7 @@ import torch
 
 from models import MODELS, build_model
 from train import OPTIMIZERS, fit
-from utils import add_common_args, add_training_args, get_device, get_loaders, save_json
+from utils import add_common_args, add_training_args, get_device, get_loaders, run_config
 
 
 def main():
@@ -24,20 +24,23 @@ def main():
 
     device = get_device(args.device)
     out = args.out_dir / "optimizers"
-    save_json({**vars(args), "torch": torch.__version__}, out / f"config_cifar{args.dataset}.json")
     loaders = get_loaders(args.dataset, args.batch_size, args.data_dir, args.num_workers, args.val_size)
 
-    results = {}
+    best = {}
     for lr in args.lrs:
-        results[lr] = {}
         for op_name in args.optimizers:
             print(f"\n== {args.model} {op_name} lr={lr:g} on {device}")
             torch.manual_seed(args.seed)  # same initial weights for every run
             net = build_model(args.model, args.dataset, args.bn_init).to(device)
-            run_dir = out / f"{args.model}_cifar{args.dataset}_{op_name}_lr{lr:g}_seed{args.seed}"
-            results[lr][op_name] = fit(net, loaders, op_name, lr, run_dir, device, epochs=args.epochs,
-                                       patience=args.patience, resume=args.resume)  # fmt: skip
-            save_json(results, out / f"all_optimizers_cifar{args.dataset}.json")
+            run_dir = out / f"{args.model}_cifar{args.dataset}_{op_name}_lr{lr:g}_bn-{args.bn_init}_seed{args.seed}"
+            config = run_config(args, model=args.model, optimizer=op_name, lr=lr, mbt=False)
+            history = fit(net, loaders, op_name, lr, run_dir, device, epochs=args.epochs,
+                          patience=args.patience, resume=args.resume, config=config)  # fmt: skip
+            best[f"{op_name} lr={lr:g}"] = max(history["acc_valid"])
+
+    print("\nBest valid accuracy")
+    for run, acc in best.items():
+        print(f"{run:20s} {acc:.2f}%")
 
 
 if __name__ == "__main__":

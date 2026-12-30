@@ -25,12 +25,14 @@ def main():
     parser.add_argument("--num-iter", type=int, default=20, help="mini-batches per search")
     args = parser.parse_args()
 
+    out = args.out_dir / "lr" / f"{args.model}_cifar{args.dataset}_bn-{args.bn_init}_seed{args.seed}.json"
+    if out.exists():
+        parser.error(f"{out} already exists: use another --out-dir or --seed")
     device = get_device(args.device)
     torch.manual_seed(args.seed)
     net = build_model(args.model, args.dataset, args.bn_init).to(device)
     print(f"{args.model}: {count_parameters(net):,} parameters on {device}")
-    out = args.out_dir / "lr"
-    save_json({**vars(args), "torch": torch.__version__}, out / f"config_cifar{args.dataset}.json")
+    config = {**vars(args), "torch": torch.__version__}
 
     results = {}
     for batch_size in args.batch_sizes:
@@ -42,7 +44,7 @@ def main():
             lr = finder.backtrack(loader, alpha=args.alpha, beta=args.beta, num_iter=args.num_iter)
             results[batch_size][lr_start] = lr
             print(f"batch size {batch_size:4d} | start {lr_start:<8g} | found {lr:.5f}", flush=True)
-            save_json(results, out / f"lr_full_cifar{args.dataset}.json")
+            save_json({"config": config, "results": results}, out)
 
 
 if __name__ == "__main__":
