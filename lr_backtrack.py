@@ -1,186 +1,103 @@
-"""
-Accompanying implementation for paper:
-BACKTRACKING GRADIENT DESCENT METHOD FOR GENERAL C1 FUNCTIONS, WITH APPLICATIONS TO DEEP LEARNING
-https://arxiv.org/pdf/1808.05160.pdf
-Forked and inspired by https://github.com/davidtvs/pytorch-lr-finder
+"""Learning rate search by two-way backtracking line search, the "MBT" in MBT-GD, MBT-MMT and MBT-NAG.
+
+Paper: https://arxiv.org/abs/1808.05160, Sections 2.5 and 4.1.
+Interface inspired by https://github.com/davidtvs/pytorch-lr-finder
 """
 
-from __future__ import print_function, with_statement, division
-import torch
-from tqdm.autonotebook import tqdm
-#import matplotlib.pyplot as plt
-import numpy as np
 import copy
 
-def change_lr(optim,lr_current):
-    for g in optim.param_groups:
-        g['lr'] = lr_current
+import numpy as np
+import torch
+from tqdm import tqdm
 
-class LRFinder(object):
-    """Learning rate finder using backtracking line search, full automatic pipeline
-        >>> lr_finder = LRFinder(model, optimizer, criterion, device)
-        >>> lr_finder.backtrack(trainloader,applied_optmizer,alpha = 0.5, beta = 0.5, num_iter = 20)
 
-    Cyclical Learning Rates for Training Neural Networks: https://arxiv.org/abs/1506.01186
-    fastai/lr_find: https://github.com/fastai/fastai
-    lrfinder: https://github.com/davidtvs/pytorch-lr-finder
+def change_lr(optimizer, lr):
+    for group in optimizer.param_groups:
+        group["lr"] = lr
 
+
+def _cycle(loader):
+    while True:
+        yield from loader
+
+
+class LRFinder:
+    """Find a learning rate that satisfies Armijo's condition on average over a few mini-batches.
+
+    `optimizer` must be plain SGD (no momentum or weight decay): each trial step has to be x - lr * grad(x).
+    The model is restored after every search. The last learning rate is the starting point of the next search.
+
+    >>> finder = LRFinder(model, torch.optim.SGD(model.parameters(), lr=100), criterion)
+    >>> lr = finder.backtrack(trainloader, alpha=1e-4, beta=0.5, num_iter=20)
     """
+
+    LR_MIN = 1e-6 - 1e-8
+    LR_MAX = 100 + 1e-8
+    MIN_DECREASE = 1e-7  # stop searching once lr * |grad|^2 is below this
 
     def __init__(self, model, optimizer, criterion, device=None):
         self.model = model
         self.optimizer = optimizer
-        self.lr_current = optimizer.param_groups[0]['lr']
         self.criterion = criterion
-        self.best_loss = None
-        self.params = list(self.model.parameters())
-        self.grads = {}
-        for i in range(len(self.params)):
-            self.grads[i] = []
-        self.lr_min = 1e-6 - 1e-8
-        self.lr_max = 100  + 1e-8
-        self.thres = 1e-7
-            
-        # Save the original state of the model and optimizer so they can be restored if
-        # needed
-        self.model_state = copy.deepcopy(model.state_dict())
-        self.model_device = next(self.model.parameters()).device
-        self.optimizer_state = optimizer.state_dict()
+        self.params = list(model.parameters())
+        self.device = device or self.params[0].device
+        self.lr_current = optimizer.param_groups[0]["lr"]
+        self.lr_BT = None
 
-        # If device is None, use the same as the model
-        if device:
-            self.device = device
-        else:
-            self.device = self.model_device
+    def backtrack(self, trainloader, alpha=0.5, beta=0.5, num_iter=20, lr_justified=True):
+        """Return the mean learning rate over `num_iter` mini-batches.
 
-    def reset(self):
-        """Restores the model to their initial states."""
-        self.model.load_state_dict(self.model_state)
-        self.model.to(self.model_device)
-        self.optimizer.load_state_dict(self.optimizer_state)
-        
-    def rollback(self, state):
-        """Restores the model to their previous states."""
-        self.model.load_state_dict(state)
-
-
-    def backtrack(self,trainloader,alpha = 0.5, beta = 0.5, num_iter = 20, lr_justified = True):
-        """Performs the learning rate backtracking line search.
-
-        Arguments:
-        train_loader (torch.utils.data.DataLoader): the training set data laoder.
-        alpha, beta: hyper parameters for backtracking line search
-        num_iter: number of mini-bactch iterations for backtracking
+        lr_justified: rescale by sqrt(batch size / dataset size), Section 4.1.1 of the paper.
         """
-        self.alpha = alpha
-        self.beta = beta
-        self.num_batches = len(trainloader.dataset)/trainloader.batch_size
-        self.lr_justified = lr_justified
-        
-        self.ratio = 1/np.sqrt(self.num_batches) if self.lr_justified else 1
-
-        # Reset test results
-        self.model_state = copy.deepcopy(self.model.state_dict())
-        self.history = {'lr':[],'loss':[]}
-        self.best_loss = None
-        for i in range(len(self.params)):
-            self.grads[i] = []
-        self.cond = True
-
-        # Move the model to the proper device
-        self.model.to(self.device)
-
-        lr_current = self.optimizer.param_groups[0]['lr']
-        # Create an iterator to get data batch by batch
-        iterator = iter(trainloader)
-        for iteration in tqdm(range(num_iter)):
-            # Get a new set of inputs and labels
-            try:
-                inputs, labels = next(iterator)
-            except StopIteration:
-                iterator = iter(trainloader)
-                inputs, labels = next(iterator)
-
-            # Train on batch and retrieve loss
-            self._train_batch(inputs, labels,lr_current)
-        self.lr_BT = np.mean(self.history['lr']) # final ouput of learning rate finder
-        if self.lr_justified:
-            self.lr_BT = self.lr_BT*self.ratio # final ouput of learning rate finder
-        print('Line Search Backtracking completed, final learning rate %.5f'%self.lr_BT)
-        self.reset()
-    
-    def _train_batch(self, inputs, labels, lr_current):
-        if len(self.history['lr']) > 0:
-                self.lr_current = max([self.lr_min,np.mean(self.history['lr'])])
-            
-        self.state = copy.deepcopy(self.model.state_dict())
+        ratio = 1 / np.sqrt(len(trainloader.dataset) / trainloader.batch_size) if lr_justified else 1
+        initial_state = copy.deepcopy(self.model.state_dict())
         self.model.train()
 
-        # Move data to the correct device
-        inputs, labels = inputs.to(self.device), labels.to(self.device)
+        found = []
+        batches = _cycle(trainloader)
+        for _ in tqdm(range(num_iter), desc="LR search", leave=False, disable=None):
+            inputs, labels = next(batches)
+            if found:
+                self.lr_current = max(self.LR_MIN, np.mean(found))
+            state = copy.deepcopy(self.model.state_dict())
+            found.append(self._search(inputs.to(self.device), labels.to(self.device), state, alpha, beta))
+            # Move on with the rescaled step, so the next mini-batch is searched from a new point.
+            self.lr_current = found[-1] * ratio
+            self._step(state, self.lr_current)
 
-        # Forwars and backward, compute gradients
-        # Forward pass
+        self.model.load_state_dict(initial_state)
+        self.lr_BT = float(np.mean(found) * ratio)
+        return self.lr_BT
+
+    def _step(self, state, lr):
+        self.model.load_state_dict(state)
+        change_lr(self.optimizer, lr)
+        self.optimizer.step()
+
+    def _search(self, inputs, labels, state, alpha, beta):
+        """Two-way backtracking on one mini-batch: shrink lr until Armijo holds, or grow it while it holds."""
         self.optimizer.zero_grad()
         loss = self.criterion(self.model(inputs), labels)
-
-        # Backward pass: compute gradients
         loss.backward()
-        self.loss = loss.item()
-        self.norm_squared = np.sum([torch.norm(param.grad, p=2).item()**2 for param in self.params])
-        
-        # Backtracking loop
-        self.track_batch(inputs, labels)
-    
-        if (self.check > 0 or np.isnan(self.check)) and self.cond:
-            while (self.check > 0 or np.isnan(self.check)) and self.cond:
-                self.lr_current = self.lr_current*self.beta                           
-                self.track_batch(inputs, labels)
+        loss = loss.item()
+        grad_norm2 = np.sum([p.grad.norm().item() ** 2 for p in self.params])
 
-        elif self.check < 0 and self.cond:
-            while self.check < 0 and self.cond:
-                self.lr_current = self.lr_current/self.beta                           
-                self.track_batch(inputs, labels)
-            self.lr_current = self.lr_current*self.beta
-            self.loss_new = self.loss_new_prev
-        
-        self.history['lr'].append(self.lr_current)
-        self.history['loss'].append(self.loss_new)
-        
-        # official update with justified learning rate:
-        self.rollback(state = self.state)
-        if self.lr_justified:
-            self.lr_current = self.lr_current* self.ratio
-        change_lr(self.optimizer,self.lr_current)
-        self.optimizer.step()
-            
-    def track_batch(self, inputs, labels):
-        self.rollback(state = self.state)
-        change_lr(self.optimizer,self.lr_current)
-        self.optimizer.step()
-        
-        try: self.loss_new_prev = self.loss_new 
-        except: self.loss_new_prev = self.loss
-        
-        self.loss_new = self.criterion(self.model(inputs), labels).item()
-        self.check = self.loss_new - self.loss + self.alpha*self.lr_current*self.norm_squared
-        
-        # check condition
-        self.cond = self.lr_current * self.norm_squared > self.thres and (self.lr_current >=  self.lr_min and self.lr_current <= self.lr_max) 
-        
-    def _validate(self, dataloader):
-        # Set model to evaluation mode and disable gradient computation
-        running_loss = 0
-        self.model.eval()
-        with torch.no_grad():
-            for batch_idx, (inputs, labels) in enumerate(dataloader):
-                # Move data to the correct device
-                inputs, labels = inputs.to(self.device), labels.to(self.device)
+        def attempt(lr):
+            """Return Armijo's excess (<= 0 when the condition holds) and whether to keep searching."""
+            self._step(state, lr)
+            with torch.no_grad():
+                new_loss = self.criterion(self.model(inputs), labels).item()
+            keep_searching = lr * grad_norm2 > self.MIN_DECREASE and self.LR_MIN <= lr <= self.LR_MAX
+            return new_loss - loss + alpha * lr * grad_norm2, keep_searching
 
-                # Forward pass and loss computation
-                outputs = self.model(inputs)
-                loss = self.criterion(outputs, labels)
-                running_loss += loss.item() * inputs.size(0)
-
-        return running_loss / len(dataloader.dataset)
-        
+        lr = self.lr_current
+        excess, keep_searching = attempt(lr)
+        if keep_searching and excess < 0:
+            while keep_searching and excess < 0:
+                lr = lr / beta
+                excess, keep_searching = attempt(lr)
+            return lr * beta
+        while keep_searching and not excess <= 0:  # "not <=" also catches NaN
+            lr = lr * beta
+            excess, keep_searching = attempt(lr)
+        return lr
