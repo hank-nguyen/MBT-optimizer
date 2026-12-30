@@ -1,164 +1,85 @@
-'''Some helper functions for PyTorch, including:
-    - get_mean_and_std: calculate the mean and std value of dataset.
-    - msr_init: net parameter initialization.
-    - progress_bar: progress bar mimic xlua.progress.
-    - count_parameters: number of parameters of input model
-'''
-import os
-import sys
-import time
-import torch
+"""Data loading, seeding and command line options shared by the experiment scripts."""
 
-import torch.nn as nn
-import torch.nn.init as init
-import torchvision
-import torchvision.transforms as transforms
+import json
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader, Subset
+from torchvision import datasets
+from torchvision.transforms import v2
+
+CIFAR = {10: datasets.CIFAR10, 100: datasets.CIFAR100}
+# CIFAR-10 statistics, used for CIFAR-100 too, as in the paper's experiments.
+MEAN, STD = (0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)
+
 
 def count_parameters(model):
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
-def dataset(cifar_dataset, batch_size):
-    print('==> Preparing data..')
-    transform_train = transforms.Compose([
-        transforms.RandomCrop(32, padding=4),
-        transforms.RandomHorizontalFlip(),
-        transforms.RandomAffine(10),
-        transforms.RandomRotation(20),
-        transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.1, hue=0.1),
-        transforms.ToTensor(),
-        transforms.Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))
-        ])
-    
-    transform_test = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))
-        ])
 
-    
-    if cifar_dataset == 10:
-    ########## CIFAR 10
-        trainset = torchvision.datasets.CIFAR10(root='./data', train=True, download=True, transform=transform_train)
-        testset = torchvision.datasets.CIFAR10(root='./data', train=False, download=True, transform=transform_test)
-    elif cifar_dataset == 100:
-    ########## CIFAR 100
-        trainset = torchvision.datasets.CIFAR100(root='./data', train=True, download=True, transform=transform_train)
-        testset = torchvision.datasets.CIFAR100(root='./data', train=False, download=True, transform=transform_test)
-        
-    trainloader = torch.utils.data.DataLoader(trainset, batch_size=batch_size, shuffle=True, num_workers=8)
-    testloader = torch.utils.data.DataLoader(testset, batch_size=batch_size, shuffle=False, num_workers=8)
-    
-    num_batches = len(trainset)/batch_size
-    print('Dataset:',trainset.__class__.__name__, 'Batch size:',batch_size)
-    return trainloader, testloader, num_batches
+def get_transforms():
+    to_tensor = [v2.ToImage(), v2.ToDtype(torch.float32, scale=True), v2.Normalize(MEAN, STD)]
+    augment = [
+        v2.RandomCrop(32, padding=4),
+        v2.RandomHorizontalFlip(),
+        v2.RandomAffine(10),
+        v2.RandomRotation(20),
+        v2.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.1, hue=0.1),
+    ]
+    return v2.Compose(augment + to_tensor), v2.Compose(to_tensor)
 
 
-def get_mean_and_std(dataset):
-    '''Compute the mean and std value of dataset.'''
-    dataloader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=True, num_workers=2)
-    mean = torch.zeros(3)
-    std = torch.zeros(3)
-    print('==> Computing mean and std..')
-    for inputs, targets in dataloader:
-        for i in range(3):
-            mean[i] += inputs[:,i,:,:].mean()
-            std[i] += inputs[:,i,:,:].std()
-    mean.div_(len(dataset))
-    std.div_(len(dataset))
-    return mean, std
+def get_loaders(dataset, batch_size, data_dir="./data", num_workers=8, val_size=0, split_seed=0):
+    """Return (train, valid, test) loaders for CIFAR-10 or CIFAR-100.
 
-def init_params(net):
-    '''Init layer parameters.'''
-    for m in net.modules():
-        if isinstance(m, nn.Conv2d):
-            init.kaiming_normal(m.weight, mode='fan_out')
-            if m.bias:
-                init.constant(m.bias, 0)
-        elif isinstance(m, nn.BatchNorm2d):
-            init.constant(m.weight, 1)
-            init.constant(m.bias, 0)
-        elif isinstance(m, nn.Linear):
-            init.normal(m.weight, std=1e-3)
-            if m.bias:
-                init.constant(m.bias, 0)
+    val_size=0 is the paper's protocol: `valid` is the test set and `test` is None, so model selection sees
+    test data. With val_size > 0, that many training images are held out as `valid`, without augmentation.
+    """
+    train_tf, eval_tf = get_transforms()
+    cifar = CIFAR[dataset]
+    train = cifar(data_dir, train=True, download=True, transform=train_tf)
+    test = cifar(data_dir, train=False, download=True, transform=eval_tf)
+
+    def loader(data, shuffle=False):
+        pin = torch.cuda.is_available()
+        return DataLoader(data, batch_size, shuffle=shuffle, num_workers=num_workers, pin_memory=pin)
+
+    if val_size == 0:
+        return loader(train, shuffle=True), loader(test), None
+    order = torch.randperm(len(train), generator=torch.Generator().manual_seed(split_seed)).tolist()
+    valid = Subset(cifar(data_dir, train=True, transform=eval_tf), order[:val_size])
+    return loader(Subset(train, order[val_size:]), shuffle=True), loader(valid), loader(test)
 
 
-_, term_width = os.popen('stty size', 'r').read().split()
-term_width = int(term_width)
+def get_device(name="auto"):
+    if name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+        return torch.device("cuda")
+    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
-TOTAL_BAR_LENGTH = 65.
-last_time = time.time()
-begin_time = last_time
-def progress_bar(current, total, msg=None):
-    global last_time, begin_time
-    if current == 0:
-        begin_time = time.time()  # Reset for new bar.
 
-    cur_len = int(TOTAL_BAR_LENGTH*current/total)
-    rest_len = int(TOTAL_BAR_LENGTH - cur_len) - 1
+def add_common_args(parser):
+    parser.add_argument("--dataset", type=int, choices=CIFAR, default=10, help="CIFAR-10 or CIFAR-100")
+    parser.add_argument("--data-dir", default="./data")
+    parser.add_argument("--out-dir", type=Path, default=Path("history"))
+    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--device", default="auto", help="auto, cuda, mps or cpu")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--bn-init", choices=["ones", "uniform"], default="ones",
+                        help="uniform: BatchNorm init of PyTorch < 1.2, needed to reproduce the paper")  # fmt: skip
 
-    sys.stdout.write(' [')
-    for i in range(cur_len):
-        sys.stdout.write('=')
-    sys.stdout.write('>')
-    for i in range(rest_len):
-        sys.stdout.write('.')
-    sys.stdout.write(']')
 
-    cur_time = time.time()
-    step_time = cur_time - last_time
-    last_time = cur_time
-    tot_time = cur_time - begin_time
+def add_training_args(parser):
+    parser.add_argument("--batch-size", type=int, default=200)
+    parser.add_argument("--epochs", type=int, default=200)
+    parser.add_argument("--patience", type=int, default=50, help="stop after this many epochs without improvement")
+    parser.add_argument("--val-size", type=int, default=0,
+                        help="training images held out for selection; 0: select on the test set")  # fmt: skip
+    parser.add_argument("--resume", action="store_true", help="continue unfinished runs from their last epoch")
 
-    L = []
-    L.append('  Step: %s' % format_time(step_time))
-    L.append(' | Tot: %s' % format_time(tot_time))
-    if msg:
-        L.append(' | ' + msg)
 
-    msg = ''.join(L)
-    sys.stdout.write(msg)
-    for i in range(term_width-int(TOTAL_BAR_LENGTH)-len(msg)-3):
-        sys.stdout.write(' ')
-
-    # Go back to the center of the bar.
-    for i in range(term_width-int(TOTAL_BAR_LENGTH/2)+2):
-        sys.stdout.write('\b')
-    sys.stdout.write(' %d/%d ' % (current+1, total))
-
-    if current < total-1:
-        sys.stdout.write('\r')
-    else:
-        sys.stdout.write('\n')
-    sys.stdout.flush()
-
-def format_time(seconds):
-    days = int(seconds / 3600/24)
-    seconds = seconds - days*3600*24
-    hours = int(seconds / 3600)
-    seconds = seconds - hours*3600
-    minutes = int(seconds / 60)
-    seconds = seconds - minutes*60
-    secondsf = int(seconds)
-    seconds = seconds - secondsf
-    millis = int(seconds*1000)
-
-    f = ''
-    i = 1
-    if days > 0:
-        f += str(days) + 'D'
-        i += 1
-    if hours > 0 and i <= 2:
-        f += str(hours) + 'h'
-        i += 1
-    if minutes > 0 and i <= 2:
-        f += str(minutes) + 'm'
-        i += 1
-    if secondsf > 0 and i <= 2:
-        f += str(secondsf) + 's'
-        i += 1
-    if millis > 0 and i <= 2:
-        f += str(millis) + 'ms'
-        i += 1
-    if f == '':
-        f = '0ms'
-    return f
+def save_json(obj, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, indent=2, default=str))
