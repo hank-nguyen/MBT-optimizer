@@ -1,21 +1,41 @@
-weights/
-data/
+# Data and results
+/data
+/history
+/weights
+/runs
 LOG/
-history/
 draft/
 backup/
-__pycache__/
-log.py
+*.pt
+*.t7
+*.pickle
+*.json
+*.csv
+*.txt
+
+# Media and archives (figures of the paper are in table/)
 *.avi
 *.mp4
 *.mov
-*.json
-*.t7
-*.pickle
-*.txt
-*.csv
 *.jpg
 *.zip
 *.tar
+*.gz
 *.7z
 
+# Python and tools
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.venv/
+.vscode/
+.idea/
+.claude/
+.DS_Store
+log.py
+
+# Secrets
+.env*
+*.pem
+*.key

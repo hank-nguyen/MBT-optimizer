@@ -1,0 +1,14 @@
+name: MBT-optimizer
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - torch>=2.6
+      - torchvision>=0.21
+      - numpy
+      - tqdm
+      - pytest
+      - ruff
