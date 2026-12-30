@@ -2,7 +2,6 @@
 
 See the paper "Aggregated Residual Transformations for Deep Neural Networks" for more details.
 '''
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -12,7 +11,7 @@ class Block(nn.Module):
     expansion = 2
 
     def __init__(self, in_planes, cardinality=32, bottleneck_width=4, stride=1):
-        super(Block, self).__init__()
+        super().__init__()
         group_width = cardinality * bottleneck_width
         self.conv1 = nn.Conv2d(in_planes, group_width, kernel_size=1, bias=False)
         self.bn1 = nn.BatchNorm2d(group_width)
@@ -39,7 +38,7 @@ class Block(nn.Module):
 
 class ResNeXt(nn.Module):
     def __init__(self, num_blocks, cardinality, bottleneck_width, num_classes=10):
-        super(ResNeXt, self).__init__()
+        super().__init__()
         self.cardinality = cardinality
         self.bottleneck_width = bottleneck_width
         self.in_planes = 64
@@ -85,11 +84,3 @@ def ResNeXt29_8x64d(num_classes=10):
 
 def ResNeXt29_32x4d(num_classes=10):
     return ResNeXt(num_blocks=[3,3,3], cardinality=32, bottleneck_width=4,num_classes=num_classes)
-
-def test_resnext():
-    net = ResNeXt29_2x64d()
-    x = torch.randn(1,3,32,32)
-    y = net(x)
-    print(y.size())
-
-# test_resnext()

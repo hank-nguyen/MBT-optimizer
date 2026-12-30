@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 class Bottleneck(nn.Module):
     def __init__(self, last_planes, in_planes, out_planes, dense_depth, stride, first_layer):
-        super(Bottleneck, self).__init__()
+        super().__init__()
         self.out_planes = out_planes
         self.dense_depth = dense_depth
 
@@ -37,7 +37,7 @@ class Bottleneck(nn.Module):
 
 class DPN(nn.Module):
     def __init__(self, cfg, num_classes = 10):
-        super(DPN, self).__init__()
+        super().__init__()
         in_planes, out_planes = cfg['in_planes'], cfg['out_planes']
         num_blocks, dense_depth = cfg['num_blocks'], cfg['dense_depth']
 
@@ -87,12 +87,3 @@ def DPN92(num_classes = 10):
         'dense_depth': (16,32,24,128)
     }
     return DPN(cfg,num_classes = num_classes)
-
-
-def test():
-    net = DPN92()
-    x = torch.randn(1,3,32,32)
-    y = net(x)
-    print(y)
-
-# test()

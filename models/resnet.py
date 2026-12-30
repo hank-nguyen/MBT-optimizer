@@ -6,7 +6,6 @@ Reference:
 [1] Kaiming He, Xiangyu Zhang, Shaoqing Ren, Jian Sun
     Deep Residual Learning for Image Recognition. arXiv:1512.03385
 '''
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -15,7 +14,7 @@ class BasicBlock(nn.Module):
     expansion = 1
 
     def __init__(self, in_planes, planes, stride=1):
-        super(BasicBlock, self).__init__()
+        super().__init__()
         self.conv1 = nn.Conv2d(in_planes, planes, kernel_size=3, stride=stride, padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(planes)
         self.conv2 = nn.Conv2d(planes, planes, kernel_size=3, stride=1, padding=1, bias=False)
@@ -40,7 +39,7 @@ class Bottleneck(nn.Module):
     expansion = 4
 
     def __init__(self, in_planes, planes, stride=1):
-        super(Bottleneck, self).__init__()
+        super().__init__()
         self.conv1 = nn.Conv2d(in_planes, planes, kernel_size=1, bias=False)
         self.bn1 = nn.BatchNorm2d(planes)
         self.conv2 = nn.Conv2d(planes, planes, kernel_size=3, stride=stride, padding=1, bias=False)
@@ -66,7 +65,7 @@ class Bottleneck(nn.Module):
 
 class ResNet(nn.Module):
     def __init__(self, block, num_blocks, num_classes=10):
-        super(ResNet, self).__init__()
+        super().__init__()
         self.in_planes = 64
 
         self.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
@@ -97,25 +96,17 @@ class ResNet(nn.Module):
         return out
 
 
-def ResNet18(num_classes):
+def ResNet18(num_classes=10):
     return ResNet(BasicBlock, [2,2,2,2],num_classes)
 
-def ResNet34(num_classes):
+def ResNet34(num_classes=10):
     return ResNet(BasicBlock, [3,4,6,3],num_classes)
 
-def ResNet50(num_classes):
+def ResNet50(num_classes=10):
     return ResNet(Bottleneck, [3,4,6,3],num_classes)
 
-def ResNet101(num_classes):
+def ResNet101(num_classes=10):
     return ResNet(Bottleneck, [3,4,23,3],num_classes)
 
-def ResNet152(num_classes):
+def ResNet152(num_classes=10):
     return ResNet(Bottleneck, [3,8,36,3],num_classes)
-
-
-def test():
-    net = ResNet18()
-    y = net(torch.randn(1,3,32,32))
-    print(y.size())
-
-# test()

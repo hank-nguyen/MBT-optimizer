@@ -10,7 +10,7 @@ import torch.nn.functional as F
 class SepConv(nn.Module):
     '''Separable Convolution.'''
     def __init__(self, in_planes, out_planes, kernel_size, stride):
-        super(SepConv, self).__init__()
+        super().__init__()
         self.conv1 = nn.Conv2d(in_planes, out_planes,
                                kernel_size, stride,
                                padding=(kernel_size-1)//2,
@@ -23,7 +23,7 @@ class SepConv(nn.Module):
 
 class CellA(nn.Module):
     def __init__(self, in_planes, out_planes, stride=1):
-        super(CellA, self).__init__()
+        super().__init__()
         self.stride = stride
         self.sep_conv1 = SepConv(in_planes, out_planes, kernel_size=7, stride=stride)
         if stride==2:
@@ -39,7 +39,7 @@ class CellA(nn.Module):
 
 class CellB(nn.Module):
     def __init__(self, in_planes, out_planes, stride=1):
-        super(CellB, self).__init__()
+        super().__init__()
         self.stride = stride
         # Left branch
         self.sep_conv1 = SepConv(in_planes, out_planes, kernel_size=7, stride=stride)
@@ -70,7 +70,7 @@ class CellB(nn.Module):
 
 class PNASNet(nn.Module):
     def __init__(self, cell_type, num_cells, num_planes,num_classes=10):
-        super(PNASNet, self).__init__()
+        super().__init__()
         self.in_planes = num_planes
         self.cell_type = cell_type
 
@@ -114,12 +114,3 @@ def PNASNetA(num_classes=10):
 
 def PNASNetB(num_classes=10):
     return PNASNet(CellB, num_cells=6, num_planes=32,num_classes=num_classes)
-
-
-def test():
-    net = PNASNetB()
-    x = torch.randn(1,3,32,32)
-    y = net(x)
-    print(y)
-
-# test()
