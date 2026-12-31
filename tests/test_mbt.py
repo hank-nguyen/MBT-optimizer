@@ -155,3 +155,162 @@ def test_heldout_split(monkeypatch):
     assert len(test.dataset) == 30
     _, valid, test = utils.get_loaders(10, 10, num_workers=0)
     assert len(valid.dataset) == 30 and test is None
+
+
+QUADRATIC_LR = 0.125  # largest 2^-k step below the Armijo bound for curvature 8 and alpha 0.5
+
+
+def search_quadratic(loader, loss_fn, net=None, **kwargs):
+    net = net or Quadratic(8.0)
+    finder = LRFinder(net, torch.optim.SGD(net.parameters(), lr=1.0), loss_fn=loss_fn)
+    return finder.backtrack(loader, alpha=0.5, beta=0.5, num_iter=1, **kwargs)
+
+
+def test_random_layers_do_not_disturb_the_search():
+    assert search_quadratic([0], lambda net, batch: net(batch) + 100 * torch.rand(())) == QUADRATIC_LR
+
+
+def test_lr_max_limits_the_search():
+    net = Quadratic(1e-3)  # flat: Armijo alone would accept far larger steps
+    finder = LRFinder(net, torch.optim.SGD(net.parameters(), lr=100), lambda out, _: out, lr_max=1)
+    assert 0.5 <= finder.backtrack([(0, 0)], lr_justified=False) <= 1
+
+
+def test_frozen_and_unused_parameters_are_ignored():
+    net = Quadratic(8.0)
+    net.frozen = nn.Parameter(torch.ones(3), requires_grad=False)
+    net.unused = nn.Parameter(torch.ones(3))
+    assert search_quadratic([0], lambda net, batch: net(batch), net) == QUADRATIC_LR
+
+
+def test_any_reiterable_loader():
+    class Stream(torch.utils.data.IterableDataset):
+        def __iter__(self):
+            return iter(range(8))
+
+    def loss_fn(net, batch):
+        return net(batch)
+
+    data = TensorDataset(torch.zeros(8, 1))
+    by_batch = torch.utils.data.BatchSampler(range(8), 2, drop_last=False)
+    for loader in (DataLoader(data, 2), DataLoader(data, batch_sampler=by_batch), [0] * 4):
+        assert search_quadratic(loader, loss_fn) == QUADRATIC_LR / 2  # sqrt(4 batches)
+    assert search_quadratic(DataLoader(Stream(), 2), loss_fn, num_batches=4) == QUADRATIC_LR / 2
+    with pytest.raises(ValueError, match="num_batches"):
+        search_quadratic(DataLoader(Stream(), 2), loss_fn)
+    with pytest.raises(ValueError, match="no batches"):
+        search_quadratic([], loss_fn, lr_justified=False)
+
+
+@pytest.mark.parametrize("kwargs", [{"momentum": 0.9}, {"weight_decay": 1e-4}])
+def test_search_rejects_other_optimizers(kwargs):
+    net = Quadratic(8.0)
+    with pytest.raises(ValueError, match="plain"):
+        LRFinder(net, torch.optim.SGD(net.parameters(), lr=1.0, **kwargs), lambda out, _: out)
+
+
+class TinyTransformer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(12, 16)
+        self.encoder = nn.TransformerEncoderLayer(16, 2, 32, dropout=0.1, batch_first=True)
+        self.head = nn.Linear(16, 12)
+
+    def forward(self, tokens):
+        return self.head(self.encoder(self.embed(tokens)))
+
+
+def token_loss(net, batch):  # a dict batch, scored per token
+    logits, labels = net(batch["tokens"]), batch["labels"]
+    return (
+        nn.functional.cross_entropy(logits.flatten(0, 1), labels.flatten()),
+        (logits.argmax(-1) == labels).sum(),
+        labels.numel(),
+    )
+
+
+def regression_loss(net, batch):  # no score: the valid loss selects the best epoch
+    return nn.functional.mse_loss(net(batch[0]), batch[1])
+
+
+def make_problem(name):
+    if name == "tokens":
+        tokens = torch.randint(0, 12, (400, 8))
+        data = [{"tokens": t, "labels": (t + 1) % 12} for t in tokens]
+        return TinyTransformer(), data, token_loss
+    x = torch.randn(400, 3, 8, 8)
+    if name == "segmentation":
+        return nn.Conv2d(3, 2, 3, padding=1), TensorDataset(x, (x[:, 0] > 0).long()), None
+    net = nn.Sequential(nn.Flatten(), nn.Linear(192, 16), nn.Tanh(), nn.Linear(16, 1))
+    return net, TensorDataset(x, x.flatten(1)[:, :3].sum(1, keepdim=True)), regression_loss
+
+
+@pytest.mark.parametrize("op_name", ["SGD", "MMT", "NAG"])
+@pytest.mark.parametrize("name", ["tokens", "segmentation", "regression"])
+def test_fit_other_problems(name, op_name, tmp_path):
+    net, data, loss_fn = make_problem(name)
+    loaders = DataLoader(data, 20, shuffle=True), DataLoader(data, 20), DataLoader(data, 20)
+    history = fit(net, loaders, op_name, 1.0, tmp_path, "cpu", loss_fn=loss_fn, mbt=True, lr_max=1, epochs=5)
+    assert history["loss_train"][-1] < 0.8 * history["loss_train"][0]
+    if name == "regression":
+        assert history["acc_valid"] == [None] * 5 and history["loss_test"] == min(history["loss_valid"])
+    else:
+        assert history["acc_test"] == max(history["acc_valid"])
+
+
+def test_loss_only_run_that_never_gets_a_finite_loss(tmp_path):
+    data = [(torch.ones(4, 1), torch.full((4, 1), math.nan))]
+    history = fit(nn.Linear(1, 1), (data, data, data), "SGD", 0.1, tmp_path, "cpu", loss_fn=regression_loss)
+    assert len(history["lr"]) == 1 and "loss_test" not in history
+
+
+def test_score_only_in_eval_mode(tmp_path):  # as in detection, where a score needs decoded predictions
+    net, data, _ = make_problem("segmentation")
+
+    def loss_fn(net, batch):
+        loss, *scored = train.classification()(net, batch)
+        return loss if net.training else (loss, *scored)
+
+    loaders = DataLoader(data, 20), DataLoader(data, 20), None
+    history = fit(net, loaders, "NAG", 1.0, tmp_path, "cpu", loss_fn=loss_fn, mbt=True, epochs=2)
+    assert history["acc_train"] == [None, None] and history["acc_valid"][-1] > 50
+
+
+def test_safeguard_rescues_a_diverging_run(tmp_path):
+    def run(safeguard):
+        torch.manual_seed(0)
+        net, data, loss_fn = make_problem("tokens")
+        loaders = DataLoader(data, 20, shuffle=True), DataLoader(data, 20), None
+        kwargs = {"loss_fn": loss_fn, "mbt": True, "safeguard": safeguard, "epochs": 3}
+        return fit(net, loaders, "NAG", 1.0, tmp_path / str(safeguard), "cpu", **kwargs)
+
+    assert not math.isfinite(run(False)["loss_train"][-1])
+    assert run(True)["acc_valid"][-1] > 0.99
+
+
+def test_safeguard_holds_the_rate_between_its_limits(monkeypatch, tmp_path):
+    searches = iter([(0.10, 1.0), (0.02, 0.5), (0.03, 0.05), (0.20, 1.0)])  # (rescaled, before rescaling)
+
+    def backtrack(self, *args, **kwargs):
+        self.start_loss = 1.0
+        rate, self.lr_armijo = next(searches)
+        return rate
+
+    monkeypatch.setattr(train.LRFinder, "backtrack", backtrack)
+    monkeypatch.setattr(train, "run_epoch", lambda *a: (1.0, 10.0))
+    loaders = None, None, None
+    history = fit(nn.Linear(1, 1), loaders, "NAG", 1.0, tmp_path, "cpu", mbt=True, safeguard=True, epochs=4)
+    assert history["lr"] == [0.10, 0.10, 0.05, 0.20]  # start, held, limited by Armijo, raised
+
+
+def test_safeguard_resume_equals_uninterrupted(tmp_path):
+    def run(folder, epochs, resume=False):
+        torch.manual_seed(0)
+        net, data, loss_fn = make_problem("tokens")
+        loaders = DataLoader(data, 20, shuffle=True), DataLoader(data, 20), None
+        kwargs = {"loss_fn": loss_fn, "mbt": True, "safeguard": True, "epochs": epochs, "resume": resume}
+        return fit(net, loaders, "NAG", 1.0, tmp_path / folder, "cpu", **kwargs)
+
+    full = run("full", 4)
+    run("parts", 2)
+    assert run("parts", 4, resume=True) == full

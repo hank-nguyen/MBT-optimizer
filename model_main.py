@@ -20,6 +20,8 @@ def main():
     parser.add_argument("--models", nargs="+", choices=MODELS, default=["LeNet"])
     parser.add_argument("--optimizers", nargs="+", choices=["SGD", "MMT", "NAG"], default=["SGD", "MMT", "NAG"])
     parser.add_argument("--lr-start", type=float, default=100, help="where the first search starts")
+    parser.add_argument("--safeguard", action="store_true",
+                        help="hold the rate, undo epochs that raise the loss; not in the published method")  # fmt: skip
     args = parser.parse_args()
 
     device = get_device(args.device)
@@ -33,9 +35,12 @@ def main():
             torch.manual_seed(args.seed)  # same initial weights for every optimizer
             net = build_model(name, args.dataset, args.bn_init).to(device)
             run_dir = out / f"{name}_cifar{args.dataset}_MBT-{op_name}_bn-{args.bn_init}_seed{args.seed}"
-            config = run_config(args, model=name, optimizer=op_name, lr=args.lr_start, mbt=True)
+            run_dir = run_dir.with_name(run_dir.name + "_safeguard" * args.safeguard)
+            extra = {"safeguard": True} if args.safeguard else {}  # published runs keep their old config
+            config = run_config(args, model=name, optimizer=op_name, lr=args.lr_start, mbt=True, **extra)
             history = fit(net, loaders, op_name, args.lr_start, run_dir, device, mbt=True, epochs=args.epochs,
-                          patience=args.patience, resume=args.resume, config=config)  # fmt: skip
+                          safeguard=args.safeguard, patience=args.patience, resume=args.resume,
+                          config=config)  # fmt: skip
             best[f"{name} MBT-{op_name}"] = max(history["acc_valid"])
 
     print("\nBest valid accuracy")

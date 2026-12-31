@@ -1,12 +1,13 @@
-"""Training loop shared by the optimizer and model comparisons, with optional MBT learning rates."""
+"""Training loop for any model, dataset and loss, with optional MBT learning rates."""
 
+import copy
 import time
 
 import torch
 from torch import nn, optim
 from tqdm import tqdm  # not tqdm.auto: it calls iter() on a DataLoader twice, starting its workers twice
 
-from lr_backtrack import LRFinder
+from lr_backtrack import LRFinder, to_device
 from utils import save_json
 
 MOMENTUM = 0.9
@@ -23,24 +24,36 @@ OPTIMIZERS = {
 HISTORY_KEYS = ("lr", "acc_train", "acc_valid", "loss_train", "loss_valid")
 
 
-def run_epoch(net, loader, criterion, device, optimizer=None):
-    """Train for one epoch, or evaluate when `optimizer` is None. Return (mean batch loss, accuracy in %)."""
+def classification(criterion=None):
+    """The default `loss_fn`: (inputs, targets) batches, scored by accuracy in % (per pixel for segmentation)."""
+    criterion = criterion or nn.CrossEntropyLoss()
+
+    def loss_fn(net, batch):
+        inputs, targets = batch
+        outputs = net(inputs)
+        return criterion(outputs, targets), 100 * (outputs.argmax(1) == targets).sum(), targets.numel()
+
+    return loss_fn
+
+
+def run_epoch(net, loader, loss_fn, device, optimizer=None):
+    """Train for one epoch, or evaluate when `optimizer` is None. Return (mean batch loss, mean score or None)."""
     training = optimizer is not None
     net.train(training)
-    losses, correct, total = [], 0, 0
+    losses, score, total = [], 0, 0
     with torch.set_grad_enabled(training):
-        for inputs, targets in tqdm(loader, desc="train" if training else "eval", leave=False, disable=None):
-            inputs, targets = inputs.to(device, non_blocking=True), targets.to(device, non_blocking=True)
-            outputs = net(inputs)
-            loss = criterion(outputs, targets)
+        for batch in tqdm(loader, desc="train" if training else "eval", leave=False, disable=None):
+            out = loss_fn(net, to_device(batch, device))
+            loss, *scored = out if isinstance(out, tuple) else (out,)
             if training:
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
             losses.append(loss.detach())
-            correct += (outputs.argmax(1) == targets).sum()
-            total += len(targets)
-    return sum(torch.stack(losses).tolist()) / len(losses), 100.0 * int(correct) / total
+            if scored:
+                score = score + torch.as_tensor(scored[0]).detach()
+                total += scored[1]
+    return sum(torch.stack(losses).tolist()) / len(losses), float(score) / total if total else None
 
 
 def _save(state, path):
@@ -50,35 +63,49 @@ def _save(state, path):
     tmp.replace(path)
 
 
-def fit(net, loaders, op_name, lr, run_dir, device, *, mbt=False, alpha=1e-4, beta=0.5, num_iter=20,
-        epochs=200, patience=50, stall_epochs=5, resume=False, config=None):  # fmt: skip
+def fit(net, loaders, op_name, lr, run_dir, device, *, loss_fn=None, mbt=False, alpha=1e-4, beta=0.5, num_iter=20,
+        lr_max=100, safeguard=False, epochs=200, patience=50, stall_epochs=5, resume=False, config=None):  # fmt: skip
     """Train `net` and return its history. Writes config.json, history.json, best.pt and last.pt to `run_dir`.
 
+    loaders: (train, valid, test); test may be None.
+    loss_fn(net, batch) returns the scalar loss, or (loss, sum of scores, number of scores) where a higher score
+    is better; scores may be left out in training mode. The mean score is stored as `acc_*` and selects the best
+    epoch; without one, the lowest valid loss does. The default is `classification()`.
+
     mbt=True finds the learning rate by backtracking, starting from `lr`: once for SGD, every epoch for the
-    momentum methods. When neither training loss nor `valid` accuracy has improved for more than
+    momentum methods. When neither training loss nor the `valid` score has improved for more than
     `stall_epochs` epochs, it switches for good to plain SGD with alpha=0.5 (Section 4.1.2 of the paper).
+    safeguard=True adds two rules to MBT for problems other than the paper's; the published method is the default.
+    1. While momentum is on, keep the previous rate if it lies between the new rescaled rate and Armijo's rate
+       before rescaling. Theorem 3.8 of the journal version allows reusing a rate between searches.
+    2. The same theorem assumes a loss that never increases. Undo an epoch whose training loss exceeds the
+       previous one by more than 10% of the initial loss, and repeat it with rates limited to beta * rate.
     Training stops after more than `patience` such epochs, or when the weights are no longer finite.
 
     Existing results are never overwritten: pass resume=True to continue them, which requires the same `config`.
     """
+    if safeguard and not mbt:
+        raise ValueError("safeguard only applies to MBT")
     train_loader, valid_loader, test_loader = loaders
     config = config or {}
     has_results = (run_dir / "last.pt").exists()
     if has_results and not resume:
         raise FileExistsError(f"{run_dir} already has results: use --resume to continue, or another --out-dir")
-    criterion = nn.CrossEntropyLoss()
+    loss_fn = loss_fn or classification()
     optimizer = OPTIMIZERS[op_name](net.parameters(), lr=lr)
-    finder = LRFinder(net, optim.SGD(net.parameters(), lr=lr), criterion, device) if mbt else None
+    finder = (
+        LRFinder(net, optim.SGD(net.parameters(), lr=lr), None, device, loss_fn=loss_fn, lr_max=lr_max) if mbt else None
+    )
     history = {k: [] for k in HISTORY_KEYS}
     # Everything besides weights, optimizer and RNG that the next epoch depends on.
-    s = {"op": op_name, "alpha": alpha, "best_loss": 1e10, "best_acc": -1.0, "stale_loss": 0, "stale_acc": 0,
-         "diverged": False}  # fmt: skip
+    s = {"op": op_name, "alpha": alpha, "best_loss": 1e10, "best_acc": -float("inf"), "stale_loss": 0, "stale_acc": 0,
+         "diverged": False, "lr_limit": float("inf"), "start_loss": None}  # fmt: skip
 
     if has_results:
         ckpt = torch.load(run_dir / "last.pt", map_location="cpu")
         if ckpt["config"] != config:
             raise ValueError(f"{run_dir} was run with {ckpt['config']}, not {config}: use another --out-dir")
-        s, history = ckpt["state"], ckpt["history"]
+        s, history = s | ckpt["state"], ckpt["history"]
         net.load_state_dict(ckpt["net"])
         optimizer = OPTIMIZERS[s["op"]](net.parameters(), lr=lr)
         optimizer.load_state_dict(ckpt["optimizer"])
@@ -100,10 +127,23 @@ def fit(net, loaders, op_name, lr, run_dir, device, *, mbt=False, alpha=1e-4, be
                 s["op"], s["alpha"] = "SGD", 0.5
             if epoch == 0 or op_name != "SGD" or stalled > stall_epochs:
                 found = finder.backtrack(train_loader, alpha=s["alpha"], beta=beta, num_iter=num_iter)
+                if safeguard and s["op"] != "SGD" and history["lr"]:
+                    found = min(max(found, history["lr"][-1]), finder.lr_armijo)
+                found = min(found, s["lr_limit"])
                 optimizer = OPTIMIZERS[s["op"]](net.parameters(), lr=found)  # momentum restarts too
 
-        loss_train, acc_train = run_epoch(net, train_loader, criterion, device, optimizer)
-        loss_valid, acc_valid = run_epoch(net, valid_loader, criterion, device)
+        before = copy.deepcopy(net.state_dict()) if safeguard else None
+        loss_train, acc_train = run_epoch(net, train_loader, loss_fn, device, optimizer)
+        if safeguard:
+            s["start_loss"] = finder.start_loss if epoch == 0 else s["start_loss"]
+            limit = (history["loss_train"][-1] if history["lr"] else s["start_loss"]) + 0.1 * abs(s["start_loss"])
+            while not loss_train <= limit and optimizer.param_groups[0]["lr"] > finder.LR_MIN:  # also catches NaN
+                s["lr_limit"] = beta * optimizer.param_groups[0]["lr"]
+                print(f"epoch {epoch:3d} | train loss {loss_train:.4g}: undone, repeated with lr {s['lr_limit']:.6f}")
+                net.load_state_dict(before)
+                optimizer = OPTIMIZERS[s["op"]](net.parameters(), lr=s["lr_limit"])
+                loss_train, acc_train = run_epoch(net, train_loader, loss_fn, device, optimizer)
+        loss_valid, acc_valid = run_epoch(net, valid_loader, loss_fn, device)
         lr_now = optimizer.param_groups[0]["lr"]
         for key, value in zip(HISTORY_KEYS, (lr_now, acc_train, acc_valid, loss_train, loss_valid), strict=True):
             history[key].append(value)
@@ -111,10 +151,11 @@ def fit(net, loaders, op_name, lr, run_dir, device, *, mbt=False, alpha=1e-4, be
         improved = loss_train <= s["best_loss"]  # False for NaN and inf
         s["stale_loss"] = 0 if improved else s["stale_loss"] + 1
         s["best_loss"] = loss_train if improved else s["best_loss"]
-        improved = acc_valid > s["best_acc"]
+        score = -loss_valid if acc_valid is None else acc_valid
+        improved = score > s["best_acc"]
         s["stale_acc"] = 0 if improved else s["stale_acc"] + 1
         if improved:
-            s["best_acc"] = acc_valid
+            s["best_acc"] = score
             _save({"net": net.state_dict(), "acc": acc_valid, "epoch": epoch}, run_dir / "best.pt")
 
         s["diverged"] = not all(p.isfinite().all() for p in net.parameters())
@@ -124,15 +165,20 @@ def fit(net, loaders, op_name, lr, run_dir, device, *, mbt=False, alpha=1e-4, be
                "state": s, "history": history, "rng": torch.get_rng_state(),
                "finder_lr": float(finder.lr_current) if mbt else None},
               run_dir / "last.pt")  # fmt: skip
-        print(f"epoch {epoch:3d} | lr {lr_now:.6f} | train loss {loss_train:.4f} acc {acc_train:.2f}% | "
-              f"valid loss {loss_valid:.4f} acc {acc_valid:.2f}% (best {s['best_acc']:.2f}%) | "
-              f"{time.time() - start:.0f}s", flush=True)  # fmt: skip
+        train_acc = "" if acc_train is None else f" acc {acc_train:.2f}"
+        valid_acc = "" if acc_valid is None else f" acc {acc_valid:.2f}"
+        valid_acc += f" (best {abs(s['best_acc']):.4g})"
+        print(f"epoch {epoch:3d} | lr {lr_now:.6f} | train loss {loss_train:.4f}{train_acc} | "
+              f"valid loss {loss_valid:.4f}{valid_acc} | {time.time() - start:.0f}s", flush=True)  # fmt: skip
         if s["diverged"]:
             print("Weights are not finite, stopping: this run cannot recover.")
 
-    if test_loader is not None:  # held-out split: the test set is used once, on the selected weights
+    if (
+        test_loader is not None and (run_dir / "best.pt").exists()
+    ):  # held-out split: the test set is used once, on the selected weights
         net.load_state_dict(torch.load(run_dir / "best.pt", map_location="cpu")["net"])
-        history["loss_test"], history["acc_test"] = run_epoch(net, test_loader, criterion, device)
+        history["loss_test"], history["acc_test"] = run_epoch(net, test_loader, loss_fn, device)
         save_json(history, run_dir / "history.json")
-        print(f"test acc {history['acc_test']:.2f}% at the best validation epoch")
+        name = "loss" if history["acc_test"] is None else "acc"
+        print(f"test {name} {history[f'{name}_test']:.4g} at the best validation epoch")
     return history
