@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+import model_main
 import train
 import utils
 from lr_backtrack import LRFinder
@@ -93,7 +94,7 @@ def test_fit_every_optimizer(op_name, tmp_path):
 @pytest.mark.parametrize("op_name", ["SGD", "MMT", "NAG"])
 def test_resume_equals_uninterrupted(op_name, tmp_path):
     loaders = make_loader(), make_loader(40, shuffle=False), None
-    kwargs = {"mbt": True, "stall_epochs": 0, "num_iter": 3}
+    kwargs = {"mbt": True, "scaled": False, "stall_epochs": 0, "num_iter": 3}
 
     def run(folder, epochs, resume=False):
         torch.manual_seed(0)
@@ -250,7 +251,8 @@ def make_problem(name):
 def test_fit_other_problems(name, op_name, tmp_path):
     net, data, loss_fn = make_problem(name)
     loaders = DataLoader(data, 20, shuffle=True), DataLoader(data, 20), DataLoader(data, 20)
-    history = fit(net, loaders, op_name, 1.0, tmp_path, "cpu", loss_fn=loss_fn, mbt=True, lr_max=1, epochs=5)
+    kwargs = {"loss_fn": loss_fn, "mbt": True, "scaled": False, "lr_max": 1, "epochs": 5}
+    history = fit(net, loaders, op_name, 1.0, tmp_path, "cpu", **kwargs)
     assert history["loss_train"][-1] < 0.8 * history["loss_train"][0]
     if name == "regression":
         assert history["acc_valid"] == [None] * 5 and history["loss_test"] == min(history["loss_valid"])
@@ -281,7 +283,7 @@ def test_safeguard_rescues_a_diverging_run(tmp_path):
         torch.manual_seed(0)
         net, data, loss_fn = make_problem("tokens")
         loaders = DataLoader(data, 20, shuffle=True), DataLoader(data, 20), None
-        kwargs = {"loss_fn": loss_fn, "mbt": True, "safeguard": safeguard, "epochs": 3}
+        kwargs = {"loss_fn": loss_fn, "mbt": True, "scaled": False, "safeguard": safeguard, "epochs": 3}
         return fit(net, loaders, "NAG", 1.0, tmp_path / str(safeguard), "cpu", **kwargs)
 
     assert not math.isfinite(run(False)["loss_train"][-1])
@@ -299,7 +301,8 @@ def test_safeguard_holds_the_rate_between_its_limits(monkeypatch, tmp_path):
     monkeypatch.setattr(train.LRFinder, "backtrack", backtrack)
     monkeypatch.setattr(train, "run_epoch", lambda *a: (1.0, 10.0))
     loaders = None, None, None
-    history = fit(nn.Linear(1, 1), loaders, "NAG", 1.0, tmp_path, "cpu", mbt=True, safeguard=True, epochs=4)
+    kwargs = {"mbt": True, "scaled": False, "safeguard": True, "epochs": 4}
+    history = fit(nn.Linear(1, 1), loaders, "NAG", 1.0, tmp_path, "cpu", **kwargs)
     assert history["lr"] == [0.10, 0.10, 0.05, 0.20]  # start, held, limited by Armijo, raised
 
 
@@ -308,9 +311,70 @@ def test_safeguard_resume_equals_uninterrupted(tmp_path):
         torch.manual_seed(0)
         net, data, loss_fn = make_problem("tokens")
         loaders = DataLoader(data, 20, shuffle=True), DataLoader(data, 20), None
-        kwargs = {"loss_fn": loss_fn, "mbt": True, "safeguard": True, "epochs": epochs, "resume": resume}
-        return fit(net, loaders, "NAG", 1.0, tmp_path / folder, "cpu", **kwargs)
+        kwargs = {"loss_fn": loss_fn, "mbt": True, "scaled": False, "safeguard": True, "epochs": epochs}
+        return fit(net, loaders, "NAG", 1.0, tmp_path / folder, "cpu", resume=resume, **kwargs)
 
     full = run("full", 4)
     run("parts", 2)
     assert run("parts", 4, resume=True) == full
+
+
+def fit_scaled(name, folder, **kwargs):
+    torch.manual_seed(0)
+    net, data, loss_fn = make_problem(name)
+    loaders = DataLoader(data, 20, shuffle=True), DataLoader(data, 20), None
+    return fit(net, loaders, "NAG", 1.0, folder, "cpu", **{"loss_fn": loss_fn, "mbt": True, "epochs": 6} | kwargs)
+
+
+@pytest.mark.parametrize("name", ["tokens", "segmentation", "regression"])
+def test_scaled_is_the_default_and_learns(name, tmp_path):
+    history = fit_scaled(name, tmp_path, patience=-1)  # no early stopping
+    assert len(history["lr"]) == 6 and history["lr"] == sorted(history["lr"], reverse=True)
+    assert history["loss_train"][-1] < 0.5 * history["loss_train"][0]
+    assert torch.load(tmp_path / "last.pt")["state"]["scaled"]
+
+
+def test_scaled_resume_equals_uninterrupted(monkeypatch, tmp_path):
+    full = fit_scaled("tokens", tmp_path / "full")
+    searches, search = [], train.ScaledMBT.search
+
+    def interrupted(self, *args):
+        searches.append(1)
+        if len(searches) == 4:
+            raise KeyboardInterrupt
+        return search(self, *args)
+
+    monkeypatch.setattr(train.ScaledMBT, "search", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        fit_scaled("tokens", tmp_path / "parts")
+    assert fit_scaled("tokens", tmp_path / "parts", resume=True) == full
+    with pytest.raises(ValueError, match="planned for 120 steps"):
+        fit_scaled("tokens", tmp_path / "parts", resume=True, epochs=8)
+    with pytest.raises(ValueError, match="scaled=True"):
+        fit_scaled("tokens", tmp_path / "parts", resume=True, scaled=False)
+
+
+def test_safeguard_needs_the_published_method(tmp_path):
+    with pytest.raises(ValueError, match="scaled=False"):
+        fit_scaled("tokens", tmp_path, safeguard=True)
+
+
+def test_command_line_defaults_to_scaled(monkeypatch, tmp_path):
+    def run(*args):
+        calls = []
+
+        def fake_fit(net, loaders, op_name, lr, run_dir, device, **kwargs):
+            calls.append((kwargs["scaled"], op_name, lr, run_dir.name, "scaled" in kwargs["config"]))
+            return {"acc_valid": [1.0]}
+
+        monkeypatch.setattr(model_main, "fit", fake_fit)
+        monkeypatch.setattr(model_main, "get_loaders", lambda *a: None)
+        monkeypatch.setattr("sys.argv", ["model_main.py", "--device", "cpu", "--out-dir", str(tmp_path), *args])
+        model_main.main()
+        return calls
+
+    assert run() == [(True, "NAG", 100, "LeNet_cifar10_ScaledMBT_bn-ones_seed0", True)]
+    names = [f"LeNet_cifar10_MBT-{op}_bn-ones_seed0" for op in ("SGD", "MMT", "NAG")]
+    assert [(c[0], c[3], c[4]) for c in run("--nonscaled")] == [(False, name, False) for name in names]
+    with pytest.raises(SystemExit):
+        run("--optimizers", "NAG")

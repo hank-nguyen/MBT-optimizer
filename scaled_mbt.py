@@ -119,6 +119,19 @@ class ScaledMBT:
         self.lr = rate if self.lr is None else min(self.lr, rate)
         return self.lr
 
+    def zero_grad(self):
+        self.model.zero_grad()
+
+    def state_dict(self):
+        return {k: getattr(self, k) for k in ("total", "momentum", "squares", "seen", "steps", "lr", "armijo")}
+
+    def load_state_dict(self, state):
+        if state["total"] != self.total:
+            raise ValueError(f"the schedule was planned for {state['total']} steps, not {self.total}")
+        vars(self).update(state)
+        for name in ("momentum", "squares"):
+            setattr(self, name, [x.to(p.device) for x, p in zip(state[name], self.params, strict=True)])
+
     @torch.no_grad()
     def step(self, grads=None):
         grads = grads or [torch.zeros_like(p) if p.grad is None else p.grad for p in self.params]
